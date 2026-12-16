@@ -1,0 +1,30 @@
+# Local verification stack — FILE ONLY (docker is not available in the
+# build VM; nothing here has been run). Dry-run by default: the API
+# simulates provisioning even with Redis/Mongo present, until live mode
+# + keys + owner approval are all set. See docs/GO_LIVE_RUNBOOK.md.
+services:
+  jarvis-api:
+    build: .
+    environment:
+      JARVIS_API_HOST: 0.0.0.0
+      JARVIS_API_PORT: "8080"
+      WICK_ORCHESTRATION_MODE: dry_run
+      RUNPOD_DRY_RUN: "true"
+      REDIS_URL: redis://redis:6379
+      MONGO_URI: mongodb://mongo:27017/wick_room
+      # JWT_SECRET: set via .env for anything beyond local dry-run
+    ports: ["8080:8080"]
+    depends_on: [redis, mongo]
+  redis:
+    image: redis:7-alpine
+  mongo:
+    image: mongo:7
+    volumes: ["mongo-data:/data/db"]
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./ops/prometheus.yml.example:/etc/prometheus/prometheus.yml:ro
+      - ./ops/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["9090:9090"]
+volumes:
+  mongo-data:

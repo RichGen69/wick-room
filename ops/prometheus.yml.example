@@ -1,0 +1,20 @@
+# Prometheus scrape config — EXAMPLE with templated target.
+#
+# The target is the JARVIS API's ACTUAL configured service address/port
+# (JARVIS_API_HOST / JARVIS_API_PORT from the environment). It must never
+# be an assumed localhost:3000 — that was the spec bug this corrects.
+#
+# Preferred: generate the real file from config so it cannot drift:
+#   renderPrometheusScrapeConfig(loadOrchestrationConfig(process.env))
+#   (src/observability/scrapeConfig.ts — fails loudly if unconfigured)
+#
+# If templating by hand, substitute both values from the deployment env:
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "wick-jarvis-api"
+    metrics_path: "/api/metrics"
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["${JARVIS_API_HOST}:${JARVIS_API_PORT}"]

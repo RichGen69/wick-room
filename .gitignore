@@ -1,0 +1,46 @@
+node_modules/
+dist/
+.next/
+coverage/
+*.log
+.DS_Store
+
+# Secrets: never commit real env files. Only the placeholder template is tracked.
+.env
+.env.*
+!.env.example
+# secrets
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+keystore.properties
+*.pem
+*.key
+id_rsa*
+*secret*
+credentials*.json
+# build artifacts
+target/
+node_modules/
+.dart_tool/
+build/
+dist/
+.next/
+__pycache__/
+*.pyc
+.gradle/
+Pods/
+DerivedData/
+Binaries/
+Intermediate/
+Saved/
+*.so
+*.a
+*.dylib
+*.dll
+*.apk
+*.aab
+.DS_Store
+.github/workflows/

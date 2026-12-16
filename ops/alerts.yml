@@ -1,0 +1,33 @@
+# Prometheus alerts — adapted to THIS repo's actual metric names/labels
+# (src/observability/metrics.ts). The pasted spec used jarvis_* names and
+# a `state` label on cues; neither exists here. Verified by test.
+groups:
+  - name: wick-jarvis
+    rules:
+      - alert: ProvisioningFailureRate
+        expr: |
+          rate(wick_provisioning_jobs_total{outcome="failed"}[5m])
+          / clamp_min(rate(wick_provisioning_jobs_total[5m]), 0.01) > 0.2
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: "RunPod provisioning failing >20%" }
+      - alert: QueueBacklog
+        expr: wick_queue_depth{queue="provisioning"} > 20
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Provisioning queue backlog > 20" }
+      - alert: UnrealCueFailures
+        expr: increase(wick_unreal_cues_total{outcome="failed"}[5m]) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Unreal gRPC cue failures spiking" }
+      - alert: APIDown
+        expr: up{job="wick-jarvis-api"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "JARVIS API unreachable" }
+      - alert: OrphanWorkers
+        expr: wick_orphan_workers > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "Provider GPU workers with no session record (possible orphan spend)" }

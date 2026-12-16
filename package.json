@@ -1,0 +1,24 @@
+{
+  "dependencies": {
+    "zod": "^3.23.8"
+  },
+  "description": "Wick Room \u2014 contained, per-account character room: pure turn engine, containment kernel, stage controller. No provider keys in code.",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "wick-room",
+  "private": true,
+  "scripts": {
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx scripts/dev-server.ts",
+    "atlas:bootstrap": "tsx scripts/atlas-bootstrap.ts"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
