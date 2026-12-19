@@ -185,3 +185,7 @@ runs dry-run only.
 
 Never commit a filled env file, never put a key in code, never invent a
 key. `.env.example` placeholders only.
+
+---
+
+© Rich Gang AI Productions. Public viewing is not a license: this repository carries no open-source license and grants no rights to use, copy, modify, or commercialise the code, characters, world, or artwork. All rights reserved.
