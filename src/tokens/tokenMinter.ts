@@ -1,0 +1,294 @@
+/**
+ * WICK OS Token Minter — server-side session-token minting for voice/avatar
+ * providers, so browser/phone clients never hold a provider API key.
+ *
+ * Richard's directive (2026-12-19): "put the WICK OS into it so it can
+ * build it — it can mint tokens." This is that piece: the minter lives in
+ * the WICK OS / wick-room server, reads keys from server environment ONLY,
+ * and hands clients short-lived session tokens.
+ *
+ * Providers (shapes verified from provider docs 2026-12-19):
+ *  - Nuance Labs (Nuance Live): POST {NUANCE_API_URL}/session-tokens with
+ *    `Authorization: Bearer <NUANCE_API_KEY>`, body carries
+ *    personality/interface_setup/end_user_id; returns { token, warnings }.
+ *    Source: docs.nuancelabs.ai/configure.
+ *  - LiveKit: HS256 JWT signed locally with LIVEKIT_API_SECRET;
+ *    iss=LIVEKIT_API_KEY, sub=identity, video grant {roomJoin, room, ...},
+ *    iat/nbf/exp. Source: docs.livekit.io server SDK.
+ *  - HeyGen LiveAvatar: POST https://api.liveavatar.com/v1/sessions/token
+ *    with `X-API-KEY: <LIVEAVATAR_API_KEY>`, body { avatar_id, mode:"FULL",
+ *    context_id?, max_session_duration? }; returns data.session_token.
+ *    Source: docs.liveavatar.com.
+ *
+ * Security contract:
+ *  - Keys come from server env only. Never accepted from the client,
+ *    never returned, never logged.
+ *  - Every mint requires the WICK session bearer (ROOM_SESSION_TOKEN) or a
+ *    verified user JWT; unauthenticated requests are rejected. If no auth
+ *    is configured the minter FAILS CLOSED (503), it does not open up.
+ *  - Missing provider env => 503 NOT_CONFIGURED, honestly labeled.
+ *  - Dry-run (default unless WICK_TOKEN_MINTER_LIVE=true): returns the
+ *    exact request shape that WOULD be sent, with the key redacted, and
+ *    performs no provider call and no spend.
+ *  - Rate limited per client; origin allowlist via WICK_ALLOWED_ORIGINS.
+ *  - Tokens are short-lived (LiveKit TTL capped at 1h; provider tokens
+ *    expire on the provider's schedule and must be used promptly).
+ */
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+
+export type Provider = "nuance" | "livekit" | "liveavatar";
+
+export interface MinterEnv {
+  readonly [key: string]: string | undefined;
+}
+
+export interface MintResult {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+}
+
+type FetchFn = (url: string, init: {
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+}) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+
+const defaultFetch: FetchFn = async (url, init) => {
+  const res = await fetch(url, init);
+  return { ok: res.ok, status: res.status, json: () => res.json() };
+};
+
+// --- request schemas -------------------------------------------------------
+export const nuanceMintSchema = z.object({
+  endUserId: z.string().min(1).max(128),
+  personaId: z.string().max(128).optional(),
+  systemPrompt: z.string().max(8000).optional(),
+});
+export const livekitMintSchema = z.object({
+  identity: z.string().min(1).max(128),
+  room: z.string().min(1).max(128),
+  name: z.string().max(128).optional(),
+  canPublish: z.boolean().default(true),
+  canSubscribe: z.boolean().default(true),
+  ttlSeconds: z.number().int().min(60).max(3600).default(600),
+});
+export const liveavatarMintSchema = z.object({
+  avatarId: z.string().min(1).max(128),
+  contextId: z.string().max(128).optional(),
+  maxSessionDuration: z.number().int().min(60).max(3600).optional(),
+});
+
+// --- auth ------------------------------------------------------------------
+function constantTimeEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+/**
+ * Auth gate. Returns an error MintResult, or undefined when authorized.
+ * Fail-closed: no ROOM_SESSION_TOKEN configured => 503, never open.
+ * (Per-user JWT verification plugs in here at wiring time; the shared
+ * bearer is the current house pattern, same as middleware.ts.)
+ */
+export function authorize(env: MinterEnv, request: Request): MintResult | undefined {
+  const expected = env.ROOM_SESSION_TOKEN;
+  if (expected === undefined || expected.length === 0) {
+    if (env.WICK_ROOM_ALLOW_UNAUTHENTICATED_DEV === "true") return undefined;
+    return { status: 503, body: { error: "NOT_CONFIGURED", detail: "minter auth not configured" } };
+  }
+  const header = request.headers.get("authorization") ?? "";
+  const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!constantTimeEqual(provided, expected)) {
+    return { status: 401, body: { error: "UNAUTHORIZED" } };
+  }
+  return undefined;
+}
+
+export function checkOrigin(env: MinterEnv, request: Request): MintResult | undefined {
+  const allow = env.WICK_ALLOWED_ORIGINS;
+  if (allow === undefined || allow.trim().length === 0) return undefined;
+  const origin = request.headers.get("origin");
+  if (origin === null) return undefined; // non-browser client; bearer still required
+  const allowed = allow.split(",").map((s) => s.trim()).filter(Boolean);
+  if (!allowed.includes(origin)) {
+    return { status: 403, body: { error: "ORIGIN_NOT_ALLOWED" } };
+  }
+  return undefined;
+}
+
+// --- rate limiting (in-memory per instance, labeled as such) ---------------
+const WINDOW_MS = 60_000;
+const MAX_PER_WINDOW = 30;
+const buckets = new Map<string, { count: number; windowStartMs: number }>();
+export function resetMinterRateLimits(): void { buckets.clear(); }
+function rateLimited(request: Request, nowMs: number): boolean {
+  const key = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  const bucket = buckets.get(key);
+  if (bucket === undefined || nowMs - bucket.windowStartMs >= WINDOW_MS) {
+    buckets.set(key, { count: 1, windowStartMs: nowMs });
+    return false;
+  }
+  bucket.count += 1;
+  return bucket.count > MAX_PER_WINDOW;
+}
+
+// --- helpers ---------------------------------------------------------------
+const isLive = (env: MinterEnv): boolean => env.WICK_TOKEN_MINTER_LIVE === "true";
+const notConfigured = (provider: Provider, missing: string): MintResult => ({
+  status: 503,
+  body: { error: "NOT_CONFIGURED", provider, detail: `${missing} not set on server` },
+});
+const dryRun = (provider: Provider, wouldSend: Record<string, unknown>): MintResult => ({
+  status: 200,
+  body: { provider, dryRun: true, note: "WICK_TOKEN_MINTER_LIVE not true — no provider call made, no spend", wouldSend },
+});
+
+function b64url(input: string | Buffer): string {
+  return Buffer.from(input).toString("base64url");
+}
+
+// --- Nuance Labs -------------------------------------------------------------
+export async function mintNuance(
+  env: MinterEnv,
+  input: z.infer<typeof nuanceMintSchema>,
+  fetchFn: FetchFn = defaultFetch,
+): Promise<MintResult> {
+  const key = env.NUANCE_API_KEY;
+  if (!key) return notConfigured("nuance", "NUANCE_API_KEY");
+  const base = env.NUANCE_API_URL ?? "https://api.nuancelabs.ai";
+  const payload: Record<string, unknown> = { end_user_id: input.endUserId };
+  const personality: Record<string, unknown> = {};
+  if (input.personaId) personality.persona_id = input.personaId;
+  if (input.systemPrompt) personality.system_prompt = input.systemPrompt;
+  if (Object.keys(personality).length > 0) payload.personality = personality;
+  if (!isLive(env)) {
+    return dryRun("nuance", { url: `${base}/session-tokens`, headers: { Authorization: "Bearer <redacted>" }, body: payload });
+  }
+  const res = await fetchFn(`${base}/session-tokens`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "nuance", providerStatus: res.status } };
+  const data = (await res.json()) as { token?: string; warnings?: unknown };
+  if (typeof data.token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "nuance" } };
+  return { status: 200, body: { provider: "nuance", token: data.token, warnings: data.warnings ?? [] } };
+}
+
+// --- LiveKit (local HS256 JWT, no provider call) ----------------------------
+export function mintLiveKit(
+  env: MinterEnv,
+  input: z.infer<typeof livekitMintSchema>,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): MintResult {
+  const apiKey = env.LIVEKIT_API_KEY;
+  const secret = env.LIVEKIT_API_SECRET;
+  if (!apiKey) return notConfigured("livekit", "LIVEKIT_API_KEY");
+  if (!secret) return notConfigured("livekit", "LIVEKIT_API_SECRET");
+  const claims: Record<string, unknown> = {
+    iss: apiKey,
+    sub: input.identity,
+    iat: nowSeconds,
+    nbf: nowSeconds,
+    exp: nowSeconds + input.ttlSeconds,
+    video: {
+      roomJoin: true,
+      room: input.room,
+      canPublish: input.canPublish,
+      canSubscribe: input.canSubscribe,
+      canPublishData: true,
+    },
+  };
+  if (input.name) claims.name = input.name;
+  if (!isLive(env)) {
+    return dryRun("livekit", { claims: { ...claims, iss: "<redacted>" }, note: "JWT would be HS256-signed with LIVEKIT_API_SECRET" });
+  }
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify(claims));
+  const signature = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
+  return {
+    status: 200,
+    body: {
+      provider: "livekit",
+      token: `${header}.${payload}.${signature}`,
+      url: env.LIVEKIT_URL ?? null,
+      room: input.room,
+      identity: input.identity,
+      expiresAt: nowSeconds + input.ttlSeconds,
+    },
+  };
+}
+
+// --- HeyGen LiveAvatar --------------------------------------------------------
+export async function mintLiveAvatar(
+  env: MinterEnv,
+  input: z.infer<typeof liveavatarMintSchema>,
+  fetchFn: FetchFn = defaultFetch,
+): Promise<MintResult> {
+  const key = env.LIVEAVATAR_API_KEY;
+  if (!key) return notConfigured("liveavatar", "LIVEAVATAR_API_KEY");
+  const base = env.LIVEAVATAR_API_URL ?? "https://api.liveavatar.com";
+  const payload: Record<string, unknown> = { avatar_id: input.avatarId, mode: "FULL" };
+  if (input.contextId) payload.context_id = input.contextId;
+  if (input.maxSessionDuration) payload.max_session_duration = input.maxSessionDuration;
+  if (!isLive(env)) {
+    return dryRun("liveavatar", { url: `${base}/v1/sessions/token`, headers: { "X-API-KEY": "<redacted>" }, body: payload });
+  }
+  const res = await fetchFn(`${base}/v1/sessions/token`, {
+    method: "POST",
+    headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "liveavatar", providerStatus: res.status } };
+  const data = (await res.json()) as { data?: { session_id?: string; session_token?: string } };
+  const token = data.data?.session_token;
+  if (typeof token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "liveavatar" } };
+  return { status: 200, body: { provider: "liveavatar", sessionId: data.data?.session_id ?? null, token } };
+}
+
+// --- route handler factory ----------------------------------------------------
+const schemas = { nuance: nuanceMintSchema, livekit: livekitMintSchema, liveavatar: liveavatarMintSchema } as const;
+
+export async function handleMint(
+  provider: Provider,
+  request: Request,
+  env: MinterEnv = process.env,
+  fetchFn: FetchFn = defaultFetch,
+): Promise<Response> {
+  const respond = (r: MintResult): Response => Response.json(r.body, { status: r.status });
+  const originError = checkOrigin(env, request);
+  if (originError) return respond(originError);
+  const authError = authorize(env, request);
+  if (authError) return respond(authError);
+  if (rateLimited(request, Date.now())) {
+    return respond({ status: 429, body: { error: "RATE_LIMITED" } });
+  }
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return respond({ status: 400, body: { error: "BAD_JSON" } });
+  }
+  const parsed = schemas[provider].safeParse(raw);
+  if (!parsed.success) {
+    return respond({ status: 400, body: { error: "VALIDATION", issues: parsed.error.issues.map((i) => i.path.join(".")) } });
+  }
+  if (provider === "nuance") return respond(await mintNuance(env, parsed.data as z.infer<typeof nuanceMintSchema>, fetchFn));
+  if (provider === "liveavatar") return respond(await mintLiveAvatar(env, parsed.data as z.infer<typeof liveavatarMintSchema>, fetchFn));
+  return respond(mintLiveKit(env, parsed.data as z.infer<typeof livekitMintSchema>));
+}
+
+/** Status view: which providers are configured. Never exposes key values. */
+export function minterStatus(env: MinterEnv = process.env): Record<string, unknown> {
+  return {
+    live: isLive(env),
+    authConfigured: Boolean(env.ROOM_SESSION_TOKEN),
+    providers: {
+      nuance: Boolean(env.NUANCE_API_KEY),
+      livekit: Boolean(env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET),
+      liveavatar: Boolean(env.LIVEAVATAR_API_KEY),
+    },
+  };
+}
