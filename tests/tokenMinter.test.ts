@@ -136,3 +136,34 @@ test("status exposes booleans only, never key values", () => {
   assert.ok(!text.includes("nk_secret_value"));
   assert.equal((status.providers as { nuance: boolean }).nuance, true);
 });
+
+test("hardening: non-JSON provider body => 502 PROVIDER_BAD_RESPONSE, no throw", async () => {
+  const fetchFn = async () => ({ ok: true, status: 200, json: async () => { throw new Error("not json"); } });
+  const out = await mintNuance(
+    { NUANCE_API_KEY: "nk_test", WICK_TOKEN_MINTER_LIVE: "true" },
+    { endUserId: "richard" },
+    fetchFn as never,
+  );
+  assert.equal(out.status, 502);
+  assert.equal(out.body.error, "PROVIDER_BAD_RESPONSE");
+});
+
+test("hardening: null provider body => 502, no throw", async () => {
+  const fetchFn = async () => ({ ok: true, status: 200, json: async () => null });
+  const out = await mintLiveAvatar(
+    { LIVEAVATAR_API_KEY: "la_test", WICK_TOKEN_MINTER_LIVE: "true" },
+    { avatarId: "avatar-1" },
+    fetchFn as never,
+  );
+  assert.equal(out.status, 502);
+  assert.equal(out.body.error, "PROVIDER_BAD_RESPONSE");
+});
+
+test("hardening: http provider base URL rejected (no secret downgrade)", async () => {
+  const out = await mintNuance(
+    { NUANCE_API_KEY: "nk_test", NUANCE_API_URL: "http://evil.example", WICK_TOKEN_MINTER_LIVE: "true" },
+    { endUserId: "richard" },
+    (async () => { throw new Error("must not be called"); }) as never,
+  );
+  assert.equal(out.status, 503);
+});

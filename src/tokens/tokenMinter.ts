@@ -55,9 +55,32 @@ type FetchFn = (url: string, init: {
 }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 const defaultFetch: FetchFn = async (url, init) => {
-  const res = await fetch(url, init);
+  // redirect:"manual" — fetch retains custom headers (X-API-KEY) across
+  // redirects, so an upstream 3xx must never carry secrets to a new host.
+  const res = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(15_000) });
   return { ok: res.ok, status: res.status, json: () => res.json() };
 };
+
+/** Provider base URLs must be https (http only for loopback dev). */
+function safeBase(raw: string | undefined, fallback: string): string | undefined {
+  const base = (raw ?? fallback).replace(/\/+$/, "");
+  try {
+    const u = new URL(base);
+    if (u.protocol === "https:") return base;
+    if (u.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(u.hostname)) return base;
+  } catch { /* fall through */ }
+  return undefined;
+}
+
+/** Parse provider JSON without throwing; null on any malformed body. */
+async function safeJson(res: { json(): Promise<unknown> }): Promise<Record<string, unknown> | null> {
+  try {
+    const data: unknown = await res.json();
+    return data !== null && typeof data === "object" ? (data as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
 
 // --- request schemas -------------------------------------------------------
 export const nuanceMintSchema = z.object({
@@ -99,7 +122,7 @@ export function authorize(env: MinterEnv, request: Request): MintResult | undefi
     return { status: 503, body: { error: "NOT_CONFIGURED", detail: "minter auth not configured" } };
   }
   const header = request.headers.get("authorization") ?? "";
-  const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const provided = /^bearer /i.test(header) ? header.slice(7) : "";
   if (!constantTimeEqual(provided, expected)) {
     return { status: 401, body: { error: "UNAUTHORIZED" } };
   }
@@ -124,6 +147,9 @@ const MAX_PER_WINDOW = 30;
 const buckets = new Map<string, { count: number; windowStartMs: number }>();
 export function resetMinterRateLimits(): void { buckets.clear(); }
 function rateLimited(request: Request, nowMs: number): boolean {
+  if (buckets.size > 1000) {
+    for (const [k, b] of buckets) if (nowMs - b.windowStartMs >= WINDOW_MS) buckets.delete(k);
+  }
   const key = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
   const bucket = buckets.get(key);
   if (bucket === undefined || nowMs - bucket.windowStartMs >= WINDOW_MS) {
@@ -157,7 +183,8 @@ export async function mintNuance(
 ): Promise<MintResult> {
   const key = env.NUANCE_API_KEY;
   if (!key) return notConfigured("nuance", "NUANCE_API_KEY");
-  const base = env.NUANCE_API_URL ?? "https://api.nuancelabs.ai";
+  const base = safeBase(env.NUANCE_API_URL, "https://api.nuancelabs.ai");
+  if (base === undefined) return { status: 503, body: { error: "NOT_CONFIGURED", provider: "nuance", detail: "NUANCE_API_URL must be https" } };
   const payload: Record<string, unknown> = { end_user_id: input.endUserId };
   const personality: Record<string, unknown> = {};
   if (input.personaId) personality.persona_id = input.personaId;
@@ -172,8 +199,8 @@ export async function mintNuance(
     body: JSON.stringify(payload),
   });
   if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "nuance", providerStatus: res.status } };
-  const data = (await res.json()) as { token?: string; warnings?: unknown };
-  if (typeof data.token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "nuance" } };
+  const data = (await safeJson(res)) as { token?: string; warnings?: unknown } | null;
+  if (data === null || typeof data.token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "nuance" } };
   return { status: 200, body: { provider: "nuance", token: data.token, warnings: data.warnings ?? [] } };
 }
 
@@ -229,7 +256,8 @@ export async function mintLiveAvatar(
 ): Promise<MintResult> {
   const key = env.LIVEAVATAR_API_KEY;
   if (!key) return notConfigured("liveavatar", "LIVEAVATAR_API_KEY");
-  const base = env.LIVEAVATAR_API_URL ?? "https://api.liveavatar.com";
+  const base = safeBase(env.LIVEAVATAR_API_URL, "https://api.liveavatar.com");
+  if (base === undefined) return { status: 503, body: { error: "NOT_CONFIGURED", provider: "liveavatar", detail: "LIVEAVATAR_API_URL must be https" } };
   const payload: Record<string, unknown> = { avatar_id: input.avatarId, mode: "FULL" };
   if (input.contextId) payload.context_id = input.contextId;
   if (input.maxSessionDuration) payload.max_session_duration = input.maxSessionDuration;
@@ -242,10 +270,10 @@ export async function mintLiveAvatar(
     body: JSON.stringify(payload),
   });
   if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "liveavatar", providerStatus: res.status } };
-  const data = (await res.json()) as { data?: { session_id?: string; session_token?: string } };
-  const token = data.data?.session_token;
+  const data = (await safeJson(res)) as { data?: { session_id?: string; session_token?: string } } | null;
+  const token = data?.data?.session_token;
   if (typeof token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "liveavatar" } };
-  return { status: 200, body: { provider: "liveavatar", sessionId: data.data?.session_id ?? null, token } };
+  return { status: 200, body: { provider: "liveavatar", sessionId: data?.data?.session_id ?? null, token } };
 }
 
 // --- route handler factory ----------------------------------------------------
@@ -260,11 +288,11 @@ export async function handleMint(
   const respond = (r: MintResult): Response => Response.json(r.body, { status: r.status });
   const originError = checkOrigin(env, request);
   if (originError) return respond(originError);
-  const authError = authorize(env, request);
-  if (authError) return respond(authError);
   if (rateLimited(request, Date.now())) {
     return respond({ status: 429, body: { error: "RATE_LIMITED" } });
   }
+  const authError = authorize(env, request);
+  if (authError) return respond(authError);
   let raw: unknown;
   try {
     raw = await request.json();
