@@ -58,7 +58,28 @@ const defaultFetch: FetchFn = async (url, init) => {
   // redirect:"manual" — fetch retains custom headers (X-API-KEY) across
   // redirects, so an upstream 3xx must never carry secrets to a new host.
   const res = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(15_000) });
-  return { ok: res.ok, status: res.status, json: () => res.json() };
+  return {
+    ok: res.ok,
+    status: res.status,
+    // Bounded read: a buggy/hostile upstream body must not OOM the minter.
+    json: async () => {
+      if (res.body === null) throw new Error("empty provider body");
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > 256 * 1024) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error("provider body too large");
+        }
+        chunks.push(value);
+      }
+      return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    },
+  };
 };
 
 /** Provider base URLs must be https (http only for loopback dev). */
@@ -66,8 +87,14 @@ function safeBase(raw: string | undefined, fallback: string): string | undefined
   const base = (raw ?? fallback).replace(/\/+$/, "");
   try {
     const u = new URL(base);
-    if (u.protocol === "https:") return base;
-    if (u.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(u.hostname)) return base;
+    // Userinfo/query/fragment in a base URL would leak embedded
+    // credentials into dry-run responses and logs; refuse them outright.
+    if (u.username !== "" || u.password !== "" || u.search !== "" || u.hash !== "") {
+      return undefined;
+    }
+    const clean = `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+    if (u.protocol === "https:") return clean;
+    if (u.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(u.hostname)) return clean;
   } catch { /* fall through */ }
   return undefined;
 }
@@ -83,22 +110,26 @@ async function safeJson(res: { json(): Promise<unknown> }): Promise<Record<strin
 }
 
 // --- request schemas -------------------------------------------------------
+const noControls = (v: string): boolean => !/[\u0000-\u001f\u007f]/.test(v);
+const idString = (max = 128) =>
+  z.string().min(1).max(max).refine(noControls, "control characters not allowed");
+
 export const nuanceMintSchema = z.object({
-  endUserId: z.string().min(1).max(128),
-  personaId: z.string().max(128).optional(),
+  endUserId: idString(),
+  personaId: idString().optional(),
   systemPrompt: z.string().max(8000).optional(),
 });
 export const livekitMintSchema = z.object({
-  identity: z.string().min(1).max(128),
-  room: z.string().min(1).max(128),
-  name: z.string().max(128).optional(),
+  identity: idString(),
+  room: idString(),
+  name: z.string().max(128).refine(noControls, "control characters not allowed").optional(),
   canPublish: z.boolean().default(true),
   canSubscribe: z.boolean().default(true),
   ttlSeconds: z.number().int().min(60).max(3600).default(600),
 });
 export const liveavatarMintSchema = z.object({
-  avatarId: z.string().min(1).max(128),
-  contextId: z.string().max(128).optional(),
+  avatarId: idString(),
+  contextId: idString().optional(),
   maxSessionDuration: z.number().int().min(60).max(3600).optional(),
 });
 
@@ -116,7 +147,7 @@ function constantTimeEqual(a: string, b: string): boolean {
  * bearer is the current house pattern, same as middleware.ts.)
  */
 export function authorize(env: MinterEnv, request: Request): MintResult | undefined {
-  const expected = env.ROOM_SESSION_TOKEN;
+  const expected = env.ROOM_SESSION_TOKEN?.trim();
   if (expected === undefined || expected.length === 0) {
     if (env.WICK_ROOM_ALLOW_UNAUTHENTICATED_DEV === "true") return undefined;
     return { status: 503, body: { error: "NOT_CONFIGURED", detail: "minter auth not configured" } };
@@ -134,8 +165,8 @@ export function checkOrigin(env: MinterEnv, request: Request): MintResult | unde
   if (allow === undefined || allow.trim().length === 0) return undefined;
   const origin = request.headers.get("origin");
   if (origin === null) return undefined; // non-browser client; bearer still required
-  const allowed = allow.split(",").map((s) => s.trim()).filter(Boolean);
-  if (!allowed.includes(origin)) {
+  const allowed = allow.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  if (!allowed.includes(origin.replace(/\/+$/, ""))) {
     return { status: 403, body: { error: "ORIGIN_NOT_ALLOWED" } };
   }
   return undefined;
@@ -146,13 +177,17 @@ const WINDOW_MS = 60_000;
 const MAX_PER_WINDOW = 30;
 const buckets = new Map<string, { count: number; windowStartMs: number }>();
 export function resetMinterRateLimits(): void { buckets.clear(); }
+const MAX_BUCKETS = 10_000;
 function rateLimited(request: Request, nowMs: number): boolean {
   if (buckets.size > 1000) {
     for (const [k, b] of buckets) if (nowMs - b.windowStartMs >= WINDOW_MS) buckets.delete(k);
   }
-  const key = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+  const key = (request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown").slice(0, 64);
   const bucket = buckets.get(key);
   if (bucket === undefined || nowMs - bucket.windowStartMs >= WINDOW_MS) {
+    // Key-rotation flood: unexpired buckets cannot be swept, so cap hard
+    // and fail closed for new keys instead of growing without bound.
+    if (bucket === undefined && buckets.size >= MAX_BUCKETS) return true;
     buckets.set(key, { count: 1, windowStartMs: nowMs });
     return false;
   }
@@ -175,6 +210,18 @@ function b64url(input: string | Buffer): string {
   return Buffer.from(input).toString("base64url");
 }
 
+function safeLiveKitUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (!["wss:", "ws:", "https:", "http:"].includes(u.protocol)) return null;
+    if (u.username !== "" || u.password !== "") return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
 // --- Nuance Labs -------------------------------------------------------------
 export async function mintNuance(
   env: MinterEnv,
@@ -193,15 +240,27 @@ export async function mintNuance(
   if (!isLive(env)) {
     return dryRun("nuance", { url: `${base}/session-tokens`, headers: { Authorization: "Bearer <redacted>" }, body: payload });
   }
-  const res = await fetchFn(`${base}/session-tokens`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  let res;
+  try {
+    res = await fetchFn(`${base}/session-tokens`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Timeout/network failure is a provider outcome (502), not a 500 crash.
+    return { status: 502, body: { error: "PROVIDER_UNREACHABLE", provider: "nuance" } };
+  }
   if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "nuance", providerStatus: res.status } };
   const data = (await safeJson(res)) as { token?: string; warnings?: unknown } | null;
-  if (data === null || typeof data.token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "nuance" } };
-  return { status: 200, body: { provider: "nuance", token: data.token, warnings: data.warnings ?? [] } };
+  if (data === null || typeof data.token !== "string" || data.token.length === 0 || data.token.length > 8192) {
+    return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "nuance" } };
+  }
+  const warnings = Array.isArray(data.warnings)
+    ? data.warnings.filter((w): w is string => typeof w === "string")
+        .slice(0, 10).map((w) => w.slice(0, 200))
+    : [];
+  return { status: 200, body: { provider: "nuance", token: data.token, warnings } };
 }
 
 // --- LiveKit (local HS256 JWT, no provider call) ----------------------------
@@ -225,7 +284,9 @@ export function mintLiveKit(
       room: input.room,
       canPublish: input.canPublish,
       canSubscribe: input.canSubscribe,
-      canPublishData: true,
+      // Data channel carries avatar.speak control events; a view-only
+      // (canPublish=false) token must not retain speak control.
+      canPublishData: input.canPublish,
     },
   };
   if (input.name) claims.name = input.name;
@@ -240,7 +301,7 @@ export function mintLiveKit(
     body: {
       provider: "livekit",
       token: `${header}.${payload}.${signature}`,
-      url: env.LIVEKIT_URL ?? null,
+      url: safeLiveKitUrl(env.LIVEKIT_URL),
       room: input.room,
       identity: input.identity,
       expiresAt: nowSeconds + input.ttlSeconds,
@@ -264,15 +325,22 @@ export async function mintLiveAvatar(
   if (!isLive(env)) {
     return dryRun("liveavatar", { url: `${base}/v1/sessions/token`, headers: { "X-API-KEY": "<redacted>" }, body: payload });
   }
-  const res = await fetchFn(`${base}/v1/sessions/token`, {
-    method: "POST",
-    headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  let res;
+  try {
+    res = await fetchFn(`${base}/v1/sessions/token`, {
+      method: "POST",
+      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return { status: 502, body: { error: "PROVIDER_UNREACHABLE", provider: "liveavatar" } };
+  }
   if (!res.ok) return { status: 502, body: { error: "PROVIDER_ERROR", provider: "liveavatar", providerStatus: res.status } };
   const data = (await safeJson(res)) as { data?: { session_id?: string; session_token?: string } } | null;
   const token = data?.data?.session_token;
-  if (typeof token !== "string") return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "liveavatar" } };
+  if (typeof token !== "string" || token.length === 0 || token.length > 8192) {
+    return { status: 502, body: { error: "PROVIDER_BAD_RESPONSE", provider: "liveavatar" } };
+  }
   return { status: 200, body: { provider: "liveavatar", sessionId: data?.data?.session_id ?? null, token } };
 }
 
@@ -295,7 +363,11 @@ export async function handleMint(
   if (authError) return respond(authError);
   let raw: unknown;
   try {
-    raw = await request.json();
+    const declared = Number(request.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > 32 * 1024) throw new Error("too large");
+    const text = await request.text();
+    if (text.length > 32 * 1024) throw new Error("too large");
+    raw = JSON.parse(text) as unknown;
   } catch {
     return respond({ status: 400, body: { error: "BAD_JSON" } });
   }

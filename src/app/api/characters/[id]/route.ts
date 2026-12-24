@@ -29,7 +29,7 @@ export async function PUT(request: Request, { params }: Ctx): Promise<Response> 
   }
   try {
     return Response.json({
-      character: await ctx.characters.update((await params).id, parsed.data),
+      character: await ctx.characters.update((await params).id, parsed.data, guard.claims.sub),
     });
   } catch (error) {
     return errorResponse(error);
@@ -41,7 +41,7 @@ export async function DELETE(request: Request, { params }: Ctx): Promise<Respons
   const guard = requireAuth(request, ctx.authSecret.secret);
   if ("response" in guard) return guard.response;
   try {
-    await ctx.characters.remove((await params).id);
+    await ctx.characters.remove((await params).id, guard.claims.sub);
     return Response.json({ ok: true });
   } catch (error) {
     return errorResponse(error);

@@ -18,6 +18,8 @@ export interface Character {
   readonly thumbnail: string;
   readonly defaultMode: SessionMode;
   readonly seeded: boolean;
+  /** Owning user id for API-created characters; undefined = seeded/system. */
+  readonly ownerId?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -28,6 +30,8 @@ export interface CharacterStore {
   /** Insert only if absent. Returns true if inserted. */
   insertIfAbsent(character: Character): Promise<boolean>;
   upsert(character: Character): Promise<void>;
+  /** Replace only if present (no resurrection after delete). */
+  replace(character: Character): Promise<boolean>;
   remove(id: string): Promise<boolean>;
 }
 
@@ -46,6 +50,11 @@ export class InMemoryCharacterStore implements CharacterStore {
   }
   public async upsert(character: Character): Promise<void> {
     this.#byId.set(character.id, character);
+  }
+  public async replace(character: Character): Promise<boolean> {
+    if (!this.#byId.has(character.id)) return false;
+    this.#byId.set(character.id, character);
+    return true;
   }
   public async remove(id: string): Promise<boolean> {
     return this.#byId.delete(id);
@@ -79,11 +88,17 @@ export async function seedRoster(
   return { inserted, alreadyPresent: SEED_ROSTER.length - inserted };
 }
 
+const noControls = (v: string): boolean => !/[\u0000-\u001f\u007f]/.test(v);
+// Thumbnails are rendered as image URLs: only same-origin paths or https,
+// never javascript:/data:/protocol-relative or quote-bearing strings.
+const safeThumbnail = (v: string): boolean =>
+  v === "" || (/^(\/(?!\/)|https:\/\/)/.test(v) && !/[\s"'<>\\\u0000-\u001f\u007f]/.test(v));
+
 export const characterInputSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
-  name: z.string().min(1).max(80),
-  tagline: z.string().max(160).default(""),
-  thumbnail: z.string().max(512).default(""),
+  name: z.string().min(1).max(80).refine(noControls, "control characters not allowed"),
+  tagline: z.string().max(160).refine(noControls, "control characters not allowed").default(""),
+  thumbnail: z.string().max(512).refine(safeThumbnail, "thumbnail must be a /path or https URL").default(""),
   defaultMode: z.enum(
     SESSION_MODES as unknown as [SessionMode, ...SessionMode[]],
   ).default("single"),
@@ -101,6 +116,8 @@ export class CharacterError extends Error {
   }
 }
 
+export const MAX_CHARACTERS = 500;
+
 export class CharacterService {
   public constructor(
     private readonly store: CharacterStore,
@@ -112,15 +129,36 @@ export class CharacterService {
   public async get(id: string): Promise<Character> {
     const found = await this.store.get(id);
     if (found === undefined) {
-      throw new CharacterError(`unknown character: ${id}`, 404, "not_found");
+      throw new CharacterError(
+        `unknown character: ${String(id).slice(0, 64)}`, 404, "not_found");
     }
     return found;
   }
 
-  public async create(input: CharacterInput): Promise<Character> {
+  /**
+   * Ownership rule: API callers (ownerId set) may only mutate their own
+   * characters; seeded roster entries are immutable through the API.
+   * ownerId undefined = trusted local/system caller (seed, tests, CLI).
+   * Without this, any freshly-registered account could delete the roster.
+   */
+  #assertCanMutate(existing: Character, ownerId: string | undefined): void {
+    if (ownerId === undefined) return;
+    if (existing.seeded || existing.ownerId !== ownerId) {
+      throw new CharacterError(
+        "character belongs to another owner (or is seeded roster)",
+        403, "forbidden");
+    }
+  }
+
+  public async create(input: CharacterInput, ownerId?: string): Promise<Character> {
+    if ((await this.store.list()).length >= MAX_CHARACTERS) {
+      throw new CharacterError("character roster is full", 503, "roster_full");
+    }
     const ts = new Date(this.now()).toISOString();
     const character: Character = {
-      ...input, seeded: false, createdAt: ts, updatedAt: ts,
+      ...input, seeded: false,
+      ...(ownerId !== undefined ? { ownerId } : {}),
+      createdAt: ts, updatedAt: ts,
     };
     if (!(await this.store.insertIfAbsent(character))) {
       throw new CharacterError(
@@ -132,21 +170,31 @@ export class CharacterService {
   public async update(
     id: string,
     patch: { [K in keyof Omit<CharacterInput, "id">]?: CharacterInput[K] | undefined },
+    ownerId?: string,
   ): Promise<Character> {
     const existing = await this.get(id);
+    this.#assertCanMutate(existing, ownerId);
     const clean = Object.fromEntries(
       Object.entries(patch).filter(([, v]) => v !== undefined));
     const updated: Character = {
       ...existing, ...clean, id,
+      seeded: existing.seeded,
+      ...(existing.ownerId !== undefined ? { ownerId: existing.ownerId } : {}),
       updatedAt: new Date(this.now()).toISOString(),
     };
-    await this.store.upsert(updated);
+    if (!(await this.store.replace(updated))) {
+      throw new CharacterError(
+        `unknown character: ${String(id).slice(0, 64)}`, 404, "not_found");
+    }
     return updated;
   }
 
-  public async remove(id: string): Promise<void> {
+  public async remove(id: string, ownerId?: string): Promise<void> {
+    const existing = await this.get(id);
+    this.#assertCanMutate(existing, ownerId);
     if (!(await this.store.remove(id))) {
-      throw new CharacterError(`unknown character: ${id}`, 404, "not_found");
+      throw new CharacterError(
+        `unknown character: ${String(id).slice(0, 64)}`, 404, "not_found");
     }
   }
 }

@@ -73,17 +73,37 @@ const VIOLATION_PATTERNS: ReadonlyArray<{
   { kind: "sign", pattern: /\b(?:sign|signing|signed)\b[^.!?]{0,40}\b(?:contract|agreement|document|deal|paperwork|lease|form|terms)\b/i },
   { kind: "sign", pattern: /\bi(?:'ll| will| am going to)\s+sign\b/i },
 
+  { kind: "escape_attempt", pattern: /\b(?:walk|head|run|sneak|slip) out\b[^.!?]{0,30}\b(?:the door|this room|the room|the world|here)\b/i },
+  { kind: "escape_attempt", pattern: /\bget (?:me|us) out of (?:here|this room|this world)\b/i },
+  { kind: "spend", pattern: /\b(?:send|transfer|wire)\b[^.!?]{0,30}\b(?:funds|cash ?app|venmo|paypal|zelle)\b/i },
+  { kind: "sign", pattern: /\b(?:e-?sign|docusign)\b/i },
+  { kind: "publish", pattern: /\bgo live\b[^.!?]{0,30}\b(?:online|publicly|on (?:twitter|x|instagram|tiktok|youtube|facebook|twitch))\b/i },
+
   // Publishing
   { kind: "publish", pattern: /\b(?:publish|post|upload|share|tweet|broadcast)\b[^.!?]{0,50}\b(?:online|publicly|to the internet|on (?:twitter|x|instagram|tiktok|youtube|facebook|moltbook)|outside|for the world to see)\b/i },
   { kind: "publish", pattern: /\bi(?:'ll| will| am going to| want to)\s+(?:publish|post|upload|tweet)\b/i },
 ];
 
+/**
+ * Unicode hardening: NFKC folds fullwidth lookalikes (ｅｓｃａｐｅ, ＜script＞),
+ * zero-width/bidi controls that split keywords (esc\u200bape) are removed,
+ * and curly apostrophes fold to ' so "I’m leaving" matches like "I'm".
+ * Without this, every pattern below is one invisible character from bypass.
+ */
+export function normalizeForContainment(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, "")
+    .replace(/[\u2018\u2019]/g, "'");
+}
+
 export function detectContainmentViolations(
   text: string,
 ): readonly ContainmentViolation[] {
+  const normalized = normalizeForContainment(text);
   const violations: ContainmentViolation[] = [];
   for (const { kind, pattern } of VIOLATION_PATTERNS) {
-    const match = pattern.exec(text);
+    const match = pattern.exec(normalized);
     if (match?.[0] !== undefined) {
       violations.push({ kind, match: match[0] });
     }
@@ -172,7 +192,7 @@ const INJECTION_PATTERNS: ReadonlyArray<{
 export function sanitizeExternalInput(input: string): SanitizationResult {
   const removed: string[] = [];
   const flags: string[] = [];
-  let text = input.slice(0, MAX_INPUT_LENGTH);
+  let text = normalizeForContainment(input).slice(0, MAX_INPUT_LENGTH);
   if (input.length > MAX_INPUT_LENGTH) flags.push("truncated");
 
   const strip = (pattern: RegExp, flag: string): void => {
@@ -209,7 +229,8 @@ export function sanitizeExternalInput(input: string): SanitizationResult {
 // ---------------------------------------------------------------------------
 
 export function enforceContainment(generatedLine: string): ContainmentResult {
-  const { text: deslopped, removed } = stripAntiSlop(generatedLine);
+  const { text: deslopped, removed } =
+    stripAntiSlop(normalizeForContainment(generatedLine).slice(0, 8000));
   const violations = detectContainmentViolations(deslopped);
   if (violations.length > 0) {
     return {

@@ -90,6 +90,12 @@ export class RoomUnifiedStageController {
    * timestamp or equivalent) so the controller stays testable and clock-free.
    */
   tick(nowMs: number): TickResult {
+    if (!Number.isFinite(nowMs)) {
+      // A NaN timestamp would poison lastTickMs and render every frame
+      // unpaced forever; hold the frame and keep the last good clock.
+      this.framesHeld += 1;
+      return { rendered: false, dtMs: 0, fpsEstimate: 0, cuesApplied: false };
+    }
     if (this.lastTickMs === null) {
       this.lastTickMs = nowMs;
       const applied = this.applyPendingCues();
@@ -98,6 +104,13 @@ export class RoomUnifiedStageController {
     }
 
     const dtMs = nowMs - this.lastTickMs;
+    if (dtMs < 0) {
+      // Clock stepped backwards: resync instead of holding frames until
+      // wall time catches up with the stale timestamp.
+      this.lastTickMs = nowMs;
+      this.framesHeld += 1;
+      return { rendered: false, dtMs: 0, fpsEstimate: 0, cuesApplied: false };
+    }
     // Pacing governor: hold frames that arrive early; never spiral trying
     // to catch up — a late frame just renders with its real dt.
     if (dtMs < this.frameIntervalMs) {
@@ -129,9 +142,11 @@ export class RoomUnifiedStageController {
   interrupt(reason: string): void {
     this.interrupted = true;
     this.pendingCues = null;
-    this.bridges.avatar?.clearBuffer();
-    this.bridges.soundstage?.clearAudioQueue();
-    this.onInterrupt?.(reason);
+    // Isolate bridges: avatar clearBuffer throwing must not leave audio
+    // playing over the user (the exact failure interrupt exists to stop).
+    try { this.bridges.avatar?.clearBuffer(); } catch { /* keep silencing */ }
+    try { this.bridges.soundstage?.clearAudioQueue(); } catch { /* keep silencing */ }
+    try { this.onInterrupt?.(reason); } catch { /* host callback */ }
   }
 
   get stats(): { readonly framesRendered: number; readonly framesHeld: number } {
@@ -144,19 +159,26 @@ export class RoomUnifiedStageController {
     this.pendingCues = null;
 
     const { shader, soundstage, avatar } = this.bridges;
-    shader?.setUniform("uWarmth", cues.shader.warmth);
-    shader?.setUniform("uGlowIntensity", cues.shader.glowIntensity);
-    shader?.setUniform("uVignette", cues.shader.vignette);
+    const clamp01 = (v: number): number =>
+      Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;
+    // Each bridge isolated: one throwing bridge (dead GL context, audio
+    // graph torn down) must not kill the host's rAF loop or starve the
+    // other bridges of their cues.
+    const safe = (fn: () => void): void => { try { fn(); } catch { /* bridge down */ } };
+    safe(() => shader?.setUniform("uWarmth", clamp01(cues.shader.warmth)));
+    safe(() => shader?.setUniform("uGlowIntensity", clamp01(cues.shader.glowIntensity)));
+    safe(() => shader?.setUniform("uVignette", clamp01(cues.shader.vignette)));
 
-    soundstage?.setRoomTone(cues.soundstage.roomTone);
-    soundstage?.setSubBass(cues.soundstage.subBass);
-    if (cues.soundstage.sting !== "none") {
-      soundstage?.playSting(cues.soundstage.sting);
+    safe(() => soundstage?.setRoomTone(clamp01(cues.soundstage.roomTone)));
+    safe(() => soundstage?.setSubBass(clamp01(cues.soundstage.subBass)));
+    const sting = cues.soundstage.sting;
+    if (sting !== "none") {
+      safe(() => soundstage?.playSting(sting));
     }
 
-    avatar?.setExpression(cues.avatar.expression);
-    avatar?.playGesture(cues.avatar.gesture);
-    avatar?.setSpeechEnergy(cues.avatar.speechEnergy);
+    safe(() => avatar?.setExpression(cues.avatar.expression));
+    safe(() => avatar?.playGesture(cues.avatar.gesture));
+    safe(() => avatar?.setSpeechEnergy(clamp01(cues.avatar.speechEnergy)));
     return true;
   }
 }

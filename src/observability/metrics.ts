@@ -55,6 +55,9 @@ function validateMetricDefinition(
       `metric ${name} declares ${labelNames.length} labels; max is ${MAX_LABELS_PER_METRIC}`,
     );
   }
+  if (new Set(labelNames).size !== labelNames.length) {
+    throw new MetricsLabelError(`metric ${name} declares duplicate label names`);
+  }
   for (const label of labelNames) {
     if (!LABEL_NAME_PATTERN.test(label)) {
       throw new MetricsLabelError(`invalid label name on ${name}: ${label}`);
@@ -94,13 +97,28 @@ function seriesKey(
         `label "${label}" value on ${metricName} exceeds ${MAX_LABEL_VALUE_LENGTH} chars`,
       );
     }
+    if (/[\u0000-\u001f\u007f]/.test(value)) {
+      // Control chars (incl. CR) in label values break exposition parsing
+      // and can forge extra series lines.
+      throw new MetricsLabelError(
+        `label "${label}" value on ${metricName} contains control characters`,
+      );
+    }
     parts.push(`${label}="${escapeLabelValue(value)}"`);
   }
   return parts.length > 0 ? `${metricName}{${parts.join(",")}}` : metricName;
 }
 
 function escapeLabelValue(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n").replace(/\r/g, "\\r");
+}
+
+function assertFinite(metricName: string, value: number): void {
+  // NaN/Infinity poison a series forever and render invalid exposition.
+  if (!Number.isFinite(value)) {
+    throw new MetricsLabelError(`metric ${metricName} value must be finite`);
+  }
 }
 
 interface SeriesStore {
@@ -155,8 +173,10 @@ export class MetricsRegistry {
   readonly #maxSeriesPerMetric: number;
 
   public constructor(options?: { maxSeriesPerMetric?: number }) {
-    this.#maxSeriesPerMetric =
-      options?.maxSeriesPerMetric ?? DEFAULT_MAX_SERIES_PER_METRIC;
+    const max = options?.maxSeriesPerMetric ?? DEFAULT_MAX_SERIES_PER_METRIC;
+    // NaN here would disable the series cap (size >= NaN is always false).
+    this.#maxSeriesPerMetric = Number.isInteger(max)
+      ? Math.min(10_000, Math.max(1, max)) : DEFAULT_MAX_SERIES_PER_METRIC;
   }
 
   #define(definition: MetricDefinition): MetricDefinition {
@@ -189,6 +209,7 @@ export class MetricsRegistry {
     });
     return {
       inc: (labels, amount = 1) => {
+        assertFinite(name, amount);
         if (amount < 0) {
           throw new MetricsLabelError(`counter ${name} cannot decrease`);
         }
@@ -218,6 +239,7 @@ export class MetricsRegistry {
       store: this.#store(labelNames),
     });
     const adjust = (labels: LabelSet, delta: number): void => {
+      assertFinite(name, delta);
       const key = seriesKey(name, definition.store.declared, labels);
       touchSeries(definition.store, key, name);
       definition.store.values.set(
@@ -227,6 +249,7 @@ export class MetricsRegistry {
     };
     return {
       set: (labels, value) => {
+        assertFinite(name, value);
         const key = seriesKey(name, definition.store.declared, labels);
         touchSeries(definition.store, key, name);
         definition.store.values.set(key, value);
@@ -246,7 +269,12 @@ export class MetricsRegistry {
     labelNames: readonly string[] = [],
     buckets: readonly number[] = [0.1, 0.5, 1, 2.5, 5, 10, 30, 60],
   ): HistogramHandle {
-    const sortedBuckets = [...buckets].sort((a, b) => a - b);
+    if (buckets.length === 0 || buckets.length > 64 ||
+        buckets.some((b) => !Number.isFinite(b))) {
+      throw new MetricsLabelError(
+        `histogram ${name} buckets must be 1..64 finite numbers`);
+    }
+    const sortedBuckets = [...new Set(buckets)].sort((a, b) => a - b);
     const definition = this.#define({
       name,
       help,
@@ -261,6 +289,7 @@ export class MetricsRegistry {
     }
     return {
       observe: (labels, value) => {
+        assertFinite(name, value);
         const key = seriesKey(name, definition.store.declared, labels);
         touchSeries(definition.store, key, name);
         let entry = data.get(key);
@@ -290,7 +319,8 @@ export class MetricsRegistry {
   public render(): string {
     const lines: string[] = [];
     for (const definition of this.#definitions.values()) {
-      lines.push(`# HELP ${definition.name} ${definition.help}`);
+      const help = definition.help.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\r/g, " ");
+      lines.push(`# HELP ${definition.name} ${help}`);
       lines.push(`# TYPE ${definition.name} ${definition.type}`);
       if (definition.type === "histogram") {
         const buckets = definition.buckets ?? [];

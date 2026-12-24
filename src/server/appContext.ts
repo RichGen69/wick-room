@@ -57,6 +57,9 @@ export function getAppContext(
       env,
     };
     seeded = seedRoster(characterStore).then(() => undefined);
+    // readyAppContext() still surfaces a seeding failure to its caller;
+    // this branch only prevents an unhandled rejection when nobody awaits.
+    void seeded.catch(() => undefined);
   }
   return context;
 }
@@ -77,18 +80,41 @@ export function resetAppContext(): void {
 
 export function errorResponse(error: unknown): Response {
   const e = error as { status?: unknown; code?: unknown; message?: string };
-  if (typeof e.status === "number" && typeof e.code === "string") {
-    return Response.json(
-      { error: e.code, message: e.message ?? e.code }, { status: e.status });
+  if (typeof e.status === "number" && Number.isInteger(e.status) &&
+      e.status >= 400 && e.status < 600 && typeof e.code === "string") {
+    // 5xx messages are internal detail; only 4xx messages are client-safe.
+    const message = e.status < 500 ? (e.message ?? e.code) : e.code;
+    return Response.json({ error: e.code, message }, { status: e.status });
   }
+  // Never echo internal error text (paths, provider detail) to clients.
   return Response.json(
-    { error: "internal", message: e.message ?? "internal error" },
+    { error: "internal", message: "internal error" },
     { status: 500 });
 }
 
+export const MAX_JSON_BODY_BYTES = 64 * 1024;
+
+/** Bounded JSON body read: huge/slow bodies cannot exhaust memory. */
 export async function readJson(request: Request): Promise<unknown> {
+  const declared = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_JSON_BODY_BYTES) return undefined;
   try {
-    return await request.json();
+    if (request.body === null) return undefined;
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_JSON_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+    if (size === 0) return undefined;
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
   } catch {
     return undefined;
   }

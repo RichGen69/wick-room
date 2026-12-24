@@ -36,7 +36,11 @@ export async function DELETE(request: Request, { params }: Ctx): Promise<Respons
   const found = await owned(request, params);
   if ("response" in found) return found.response;
   try {
-    await found.ctx.orchestrator.endSession(found.id);
+    if (found.ctx.orchestrator.session(found.id) !== undefined) {
+      await found.ctx.orchestrator.endSession(found.id);
+    }
+    // Ownership is cleaned even if the orchestrator already lost the
+    // session — otherwise the record is stuck and undeletable forever.
     found.ctx.ownership.delete(found.id);
     return Response.json({ ok: true, dryRun: found.ctx.orchestrator.dryRun });
   } catch (error) {

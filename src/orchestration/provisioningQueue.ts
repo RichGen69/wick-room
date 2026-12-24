@@ -30,10 +30,12 @@ export interface ProvisionJobPayload {
  * with the original job instead of provisioning a second worker.
  */
 export function deterministicJobId(payload: ProvisionJobPayload): string {
+  // encodeURIComponent each component: a sessionId containing ":" could
+  // otherwise collide with a different (session, mode, slot) tuple.
   return [
     "provision",
-    payload.sessionId,
-    payload.mode,
+    encodeURIComponent(payload.sessionId),
+    encodeURIComponent(payload.mode),
     `slot-${payload.slotIndex}`,
     `gpu-${payload.gpus}`,
   ].join(":");
@@ -48,7 +50,10 @@ export function backoffDelayMs(
   if (attempt < 0 || !Number.isInteger(attempt)) {
     throw new Error("attempt must be a non-negative integer");
   }
-  return Math.min(capMs, baseMs * 2 ** attempt);
+  if (!Number.isFinite(baseMs) || baseMs < 0 || !Number.isFinite(capMs) || capMs < 0) {
+    throw new Error("backoff base/cap must be finite and non-negative");
+  }
+  return Math.min(capMs, baseMs * 2 ** Math.min(attempt, 30));
 }
 
 export type JobState = "queued" | "active" | "completed" | "failed";
@@ -61,6 +66,7 @@ export interface ProvisionJob {
   nextAttemptAtMs: number;
   lastError: string | undefined;
   resultWorkerId: string | undefined;
+  finishedAtMs: number | undefined;
 }
 
 export interface EnqueueResult {
@@ -94,8 +100,13 @@ export class InMemoryProvisioningQueue implements ProvisioningQueue {
     baseBackoffMs?: number;
     now?: () => number;
   }) {
-    this.#maxAttempts = options?.maxAttempts ?? 5;
-    this.#baseBackoffMs = options?.baseBackoffMs ?? 1000;
+    const maxAttempts = options?.maxAttempts ?? 5;
+    // NaN maxAttempts would retry forever (attempts >= NaN is false).
+    this.#maxAttempts = Number.isInteger(maxAttempts)
+      ? Math.min(20, Math.max(1, maxAttempts)) : 5;
+    const baseBackoff = options?.baseBackoffMs ?? 1000;
+    this.#baseBackoffMs = Number.isFinite(baseBackoff)
+      ? Math.min(60_000, Math.max(0, baseBackoff)) : 1000;
     this.#now = options?.now ?? Date.now;
   }
 
@@ -103,8 +114,19 @@ export class InMemoryProvisioningQueue implements ProvisioningQueue {
     const id = deterministicJobId(payload);
     const existing = this.#jobs.get(id);
     if (existing !== undefined) {
+      if (existing.state === "failed") {
+        // A fresh request for the same slot revives a dead job instead
+        // of deduping into a failure that can never provision.
+        existing.state = "queued";
+        existing.attempts = 0;
+        existing.nextAttemptAtMs = this.#now();
+        existing.lastError = undefined;
+        existing.finishedAtMs = undefined;
+        return { job: existing, deduplicated: false };
+      }
       return { job: existing, deduplicated: true };
     }
+    this.#pruneFinished();
     const job: ProvisionJob = {
       id,
       payload,
@@ -113,6 +135,7 @@ export class InMemoryProvisioningQueue implements ProvisioningQueue {
       nextAttemptAtMs: this.#now(),
       lastError: undefined,
       resultWorkerId: undefined,
+      finishedAtMs: undefined,
     };
     this.#jobs.set(id, job);
     return { job, deduplicated: false };
@@ -137,25 +160,51 @@ export class InMemoryProvisioningQueue implements ProvisioningQueue {
    * Failures reschedule with exponential backoff until maxAttempts, then
    * the job is failed (never silently dropped, never retried forever).
    */
+  /** Bound retained history: finished jobs older than 1h (or oldest beyond cap) go. */
+  #pruneFinished(): void {
+    if (this.#jobs.size <= 1000) return;
+    const cutoff = this.#now() - 3_600_000;
+    for (const [id, job] of this.#jobs) {
+      if ((job.state === "completed" || job.state === "failed") &&
+          (job.finishedAtMs ?? 0) < cutoff) {
+        this.#jobs.delete(id);
+      }
+    }
+    for (const [id, job] of this.#jobs) {
+      if (this.#jobs.size <= 1000) break;
+      if (job.state === "completed" || job.state === "failed") {
+        this.#jobs.delete(id);
+      }
+    }
+  }
+
   public async processDue(
     handler: (job: ProvisionJob) => Promise<string>,
+    filter?: (job: ProvisionJob) => boolean,
   ): Promise<ProvisionJob[]> {
     const processed: ProvisionJob[] = [];
-    for (const job of this.#jobs.values()) {
-      if (job.state !== "queued" || job.nextAttemptAtMs > this.#now()) {
-        continue;
-      }
+    // Snapshot due jobs first: jobs enqueued by the handler mid-pass are
+    // not processed until the next pass (no re-entrant runaway), and a
+    // filter keeps one session's pass from consuming another's jobs.
+    const due = [...this.#jobs.values()].filter(
+      (job) => job.state === "queued" && job.nextAttemptAtMs <= this.#now() &&
+        (filter === undefined || filter(job)),
+    );
+    for (const job of due) {
+      if (job.state !== "queued") continue; // claimed by a concurrent pass
       job.state = "active";
       job.attempts += 1;
       try {
         job.resultWorkerId = await handler(job);
         job.state = "completed";
         job.lastError = undefined;
+        job.finishedAtMs = this.#now();
       } catch (error) {
         job.lastError =
           error instanceof Error ? error.message : String(error);
         if (job.attempts >= this.#maxAttempts) {
           job.state = "failed";
+          job.finishedAtMs = this.#now();
         } else {
           job.state = "queued";
           job.nextAttemptAtMs =

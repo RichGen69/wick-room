@@ -18,7 +18,7 @@
  */
 
 export const config = {
-  matcher: ["/api/room/:path*"],
+  matcher: ["/api/room", "/api/room/:path*"],
 };
 
 const WINDOW_MS = 60_000;
@@ -36,9 +36,14 @@ export function resetRateLimits(): void {
   buckets.clear();
 }
 
+const MAX_BUCKETS = 10_000;
+
 function clientKey(request: Request): string {
+  // NOTE: X-Forwarded-For is only trustworthy behind a proxy that sets/
+  // sanitizes it; direct exposure lets clients rotate keys. The bucket
+  // cap below bounds the memory damage either way.
   const forwarded = request.headers.get("x-forwarded-for");
-  const first = forwarded?.split(",")[0]?.trim();
+  const first = forwarded?.split(",")[0]?.trim().slice(0, 64);
   return first !== undefined && first.length > 0 ? first : "unknown";
 }
 
@@ -46,6 +51,14 @@ function rateLimited(request: Request, nowMs: number): boolean {
   const key = clientKey(request);
   const bucket = buckets.get(key);
   if (bucket === undefined || nowMs - bucket.windowStartMs >= WINDOW_MS) {
+    if (bucket === undefined && buckets.size >= MAX_BUCKETS) {
+      // Sweep expired windows; if still full, fail closed for new keys
+      // rather than growing the map without bound (key-rotation flood).
+      for (const [k, b] of buckets) {
+        if (nowMs - b.windowStartMs >= WINDOW_MS) buckets.delete(k);
+      }
+      if (buckets.size >= MAX_BUCKETS) return true;
+    }
     buckets.set(key, { count: 1, windowStartMs: nowMs });
     return false;
   }
@@ -65,7 +78,7 @@ function tokensMatch(provided: string, expected: string): boolean {
 
 export function middleware(request: Request): Response | undefined {
   const url = new URL(request.url);
-  if (!url.pathname.startsWith("/api/room/")) {
+  if (url.pathname !== "/api/room" && !url.pathname.startsWith("/api/room/")) {
     return undefined;
   }
 
@@ -76,7 +89,7 @@ export function middleware(request: Request): Response | undefined {
     );
   }
 
-  const expectedToken = process.env["ROOM_SESSION_TOKEN"];
+  const expectedToken = process.env["ROOM_SESSION_TOKEN"]?.trim();
   if (expectedToken === undefined || expectedToken.length === 0) {
     if (process.env["WICK_ROOM_ALLOW_UNAUTHENTICATED_DEV"] === "true") {
       return undefined;
@@ -88,7 +101,7 @@ export function middleware(request: Request): Response | undefined {
   }
 
   const authorization = request.headers.get("authorization") ?? "";
-  const provided = authorization.startsWith("Bearer ")
+  const provided = /^bearer /i.test(authorization)
     ? authorization.slice("Bearer ".length)
     : "";
   if (provided.length === 0 || !tokensMatch(provided, expectedToken)) {

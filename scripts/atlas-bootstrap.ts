@@ -38,9 +38,10 @@ export async function bootstrap(db: MinimalDb): Promise<void> {
   }
   for (const character of SEED_ROSTER) {
     // $setOnInsert upsert = idempotent seed, never overwrites edits.
+    const ts = new Date().toISOString();
     await db.collection("characters").updateOne(
       { id: character.id },
-      { $setOnInsert: { ...character, seeded: true } },
+      { $setOnInsert: { ...character, seeded: true, createdAt: ts, updatedAt: ts } },
       { upsert: true });
   }
   console.log(`[atlas] roster seeded (${SEED_ROSTER.length}, idempotent)`);
@@ -78,7 +79,12 @@ async function main(): Promise<void> {
 
 if (process.argv[1]?.endsWith("atlas-bootstrap.ts")) {
   main().catch((error: unknown) => {
-    console.error(error);
+    // Driver errors can embed the connection string (with password).
+    const uri = (process.env["MONGO_URI"] ?? "").trim();
+    let message = error instanceof Error ? error.message : String(error);
+    if (uri) message = message.split(uri).join("<MONGO_URI redacted>");
+    message = message.replace(/mongodb(\+srv)?:\/\/[^\s"']+/gi, "mongodb://<redacted>");
+    console.error(`[atlas] failed: ${message}`);
     process.exit(1);
   });
 }

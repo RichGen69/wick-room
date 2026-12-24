@@ -46,6 +46,24 @@ export function renderPrometheusScrapeConfig(
   const jobName = options?.jobName ?? "wick-jarvis-api";
   const metricsPath = options?.metricsPath ?? "/api/metrics";
   const interval = options?.scrapeIntervalSeconds ?? 15;
+  // Every interpolated value is validated: this string is YAML, and a
+  // quote/newline in host/job/path would inject arbitrary scrape config.
+  const hostOk = /^[A-Za-z0-9._-]+$/.test(host) || /^\[[0-9A-Fa-f:]+\]$/.test(host) ||
+    /^[0-9A-Fa-f:]+$/.test(host);
+  if (!hostOk) throw new ScrapeConfigError(`invalid scrape host: ${host.slice(0, 64)}`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ScrapeConfigError("scrape port must be 1..65535");
+  }
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(jobName)) {
+    throw new ScrapeConfigError("jobName must be 1..64 chars of [A-Za-z0-9._-]");
+  }
+  if (!/^\/[A-Za-z0-9._\/-]{0,128}$/.test(metricsPath) || metricsPath.includes("..")) {
+    throw new ScrapeConfigError("metricsPath must be a simple absolute path");
+  }
+  if (!Number.isInteger(interval) || interval < 1 || interval > 3600) {
+    throw new ScrapeConfigError("scrapeIntervalSeconds must be an integer in 1..3600");
+  }
+  const target = host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
 
   return [
     "# Generated from JARVIS_API_HOST / JARVIS_API_PORT — the API's actual",
@@ -55,7 +73,7 @@ export function renderPrometheusScrapeConfig(
     `    metrics_path: "${metricsPath}"`,
     `    scrape_interval: ${interval}s`,
     "    static_configs:",
-    `      - targets: ["${host}:${port}"]`,
+    `      - targets: ["${target}"]`,
     "",
   ].join("\n");
 }

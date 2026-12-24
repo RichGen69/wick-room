@@ -21,13 +21,25 @@ export function getPs2Status(
     (env["TURN_URL"] ?? "").trim() !== "" &&
     (env["TURN_USER"] ?? "").trim() !== "" &&
     (env["TURN_PASS"] ?? "").trim() !== "";
-  if (signalUrl === "") {
+  // Only real signalling schemes, never userinfo (embedded credentials
+  // would be handed to every unauthenticated status caller).
+  let signalOk = false;
+  if (signalUrl !== "") {
+    try {
+      const u = new URL(signalUrl);
+      signalOk = ["ws:", "wss:", "http:", "https:"].includes(u.protocol) &&
+        u.username === "" && u.password === "";
+    } catch { signalOk = false; }
+  }
+  if (signalUrl === "" || !signalOk) {
     return {
       configured: false,
       mode: "dry_run",
       signalUrl: undefined,
       turnConfigured,
-      note: "No PS2 signal server configured; sessions render a labeled dry-run placeholder. Set PIXEL_STREAMING_SIGNAL_URL (+ TURN_*) to go live.",
+      note: signalUrl === ""
+        ? "No PS2 signal server configured; sessions render a labeled dry-run placeholder. Set PIXEL_STREAMING_SIGNAL_URL (+ TURN_*) to go live."
+        : "PIXEL_STREAMING_SIGNAL_URL is not a valid ws/wss/http/https URL without credentials; treating PS2 as not configured.",
     };
   }
   return {

@@ -12,6 +12,8 @@ import {
 } from "../../../server/appContext";
 import { sessionView } from "../../../server/sessionView";
 
+export const MAX_SESSIONS_PER_USER = 8;
+
 const createSchema = z.object({
   characterId: z.string().min(1).max(64).optional(),
   mode: z.enum(SESSION_MODES as unknown as [SessionMode, ...SessionMode[]])
@@ -28,7 +30,11 @@ export async function GET(request: Request): Promise<Response> {
     .filter((o) => o.userId === guard.claims.sub)
     .flatMap((o) => {
       const handle = ctx.orchestrator.session(o.sessionId);
-      return handle === undefined ? [] : [sessionView(handle, o, ctx.env)];
+      if (handle === undefined) {
+        ctx.ownership.delete(o.sessionId); // self-heal stale ownership
+        return [];
+      }
+      return [sessionView(handle, o, ctx.env)];
     });
   return Response.json({ sessions: mine, dryRun: ctx.orchestrator.dryRun });
 }
@@ -40,6 +46,15 @@ export async function POST(request: Request): Promise<Response> {
   const parsed = createSchema.safeParse(await readJson(request) ?? {});
   if (!parsed.success) {
     return Response.json({ error: "invalid_body" }, { status: 400 });
+  }
+  // Per-user active-session cap: one account must not allocate the fleet.
+  const activeMine = [...ctx.ownership.values()]
+    .filter((o) => o.userId === guard.claims.sub &&
+      ctx.orchestrator.session(o.sessionId) !== undefined).length;
+  if (activeMine >= MAX_SESSIONS_PER_USER) {
+    return Response.json(
+      { error: "too_many_sessions", message: `max ${MAX_SESSIONS_PER_USER} active sessions per user` },
+      { status: 429 });
   }
   try {
     let mode: SessionMode = parsed.data.mode ?? "single";

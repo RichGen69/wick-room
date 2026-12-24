@@ -67,6 +67,9 @@ export class SessionPlanError extends Error {
   }
 }
 
+export const MAX_STREAMS = 64;
+export const MAX_GPUS_PER_STREAM = 16;
+
 export function planSession(
   mode: SessionMode,
   options?: { streams?: number; gpusPerStream?: number },
@@ -104,8 +107,10 @@ export function planSession(
     }
     case "quadruple": {
       const gpusPerStream = options?.gpusPerStream ?? 1;
-      if (gpusPerStream < 1 || !Number.isInteger(gpusPerStream)) {
-        throw new SessionPlanError("gpusPerStream must be a positive integer");
+      if (gpusPerStream < 1 || gpusPerStream > MAX_GPUS_PER_STREAM ||
+          !Number.isInteger(gpusPerStream)) {
+        throw new SessionPlanError(
+          `gpusPerStream must be an integer in 1..${MAX_GPUS_PER_STREAM}`);
       }
       // Four independently managed streams — never two.
       const streamSlots = 4;
@@ -120,12 +125,14 @@ export function planSession(
     case "high_performance": {
       const streams = options?.streams ?? 1;
       const gpusPerStream = options?.gpusPerStream ?? 2;
-      if (!Number.isInteger(streams) || streams < 1) {
-        throw new SessionPlanError("streams must be a positive integer");
-      }
-      if (!Number.isInteger(gpusPerStream) || gpusPerStream < 2) {
+      if (!Number.isInteger(streams) || streams < 1 || streams > MAX_STREAMS) {
         throw new SessionPlanError(
-          "high_performance requires >= 2 GPUs/stream (multi-GPU mode)",
+          `streams must be an integer in 1..${MAX_STREAMS}`);
+      }
+      if (!Number.isInteger(gpusPerStream) || gpusPerStream < 2 ||
+          gpusPerStream > MAX_GPUS_PER_STREAM) {
+        throw new SessionPlanError(
+          `high_performance requires 2..${MAX_GPUS_PER_STREAM} GPUs/stream (multi-GPU mode)`,
         );
       }
       return {
@@ -136,6 +143,8 @@ export function planSession(
         pixelStreamingConnections: streams,
       };
     }
+    default:
+      throw new SessionPlanError(`unknown session mode: ${String(mode)}`);
   }
 }
 
@@ -170,14 +179,25 @@ export function allocateSlots(
   workers: readonly WorkerCapacity[],
 ): AllocationResult {
   const free = new Map<string, number>();
-  const ordered = [...workers].sort((a, b) => {
+  // Duplicate workerIds would double-count one worker's capacity (the
+  // free map keys by id, the ordered list does not). First entry wins.
+  const seen = new Set<string>();
+  const unique = workers.filter((w) => {
+    if (seen.has(w.workerId)) return false;
+    seen.add(w.workerId);
+    return true;
+  });
+  const ordered = [...unique].sort((a, b) => {
     if (a.baseline !== b.baseline) {
       return a.baseline ? -1 : 1;
     }
     return a.workerId.localeCompare(b.workerId);
   });
   for (const worker of ordered) {
-    free.set(worker.workerId, Math.max(0, worker.totalGpus - worker.usedGpus));
+    const total = Number.isFinite(worker.totalGpus) ? Math.max(0, worker.totalGpus) : 0;
+    const used = Number.isFinite(worker.usedGpus)
+      ? Math.min(total, Math.max(0, worker.usedGpus)) : total;
+    free.set(worker.workerId, total - used);
   }
 
   const assignments: SlotAssignment[] = [];

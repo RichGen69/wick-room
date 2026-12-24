@@ -28,7 +28,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   try {
     return Response.json(
-      { character: await ctx.characters.create(parsed.data) },
+      { character: await ctx.characters.create(parsed.data, guard.claims.sub) },
       { status: 201 });
   } catch (error) {
     return errorResponse(error);

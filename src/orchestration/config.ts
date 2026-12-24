@@ -41,13 +41,19 @@ function parsePositiveInt(
   raw: string | undefined,
   fallback: number,
   name: string,
+  max: number,
 ): number {
   if (raw === undefined || raw.trim() === "") {
     return fallback;
   }
-  const value = Number.parseInt(raw, 10);
-  if (!Number.isInteger(value) || value <= 0) {
+  // Strict: parseInt("4abc") === 4 silently accepted typos; huge values
+  // would make the orchestrator allocate an absurd baseline fleet.
+  if (!/^\d{1,9}$/.test(raw.trim())) {
     throw new FailClosedError([`${name} (must be a positive integer)`]);
+  }
+  const value = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(value) || value <= 0 || value > max) {
+    throw new FailClosedError([`${name} (must be 1..${max})`]);
   }
   return value;
 }
@@ -64,15 +70,24 @@ export function loadOrchestrationConfig(
       : "dry_run";
 
   const apiHostRaw = env["JARVIS_API_HOST"];
-  const apiHost =
-    apiHostRaw !== undefined && apiHostRaw.trim() !== ""
-      ? apiHostRaw.trim()
-      : undefined;
+  let apiHost: string | undefined;
+  if (apiHostRaw !== undefined && apiHostRaw.trim() !== "") {
+    apiHost = apiHostRaw.trim();
+    // Hostname / IPv4 / IPv6 literal only — this value lands in scrape
+    // config YAML and URLs, so whitespace/quotes/schemes are refused.
+    if (!/^[A-Za-z0-9._-]+$/.test(apiHost) && !/^\[[0-9A-Fa-f:]+\]$/.test(apiHost) &&
+        !/^[0-9A-Fa-f:]+$/.test(apiHost)) {
+      throw new FailClosedError(["JARVIS_API_HOST (must be a hostname or IP literal)"]);
+    }
+  }
 
   const apiPortRaw = env["JARVIS_API_PORT"];
   let apiPort: number | undefined;
   if (apiPortRaw !== undefined && apiPortRaw.trim() !== "") {
-    const parsed = Number.parseInt(apiPortRaw, 10);
+    if (!/^\d{1,9}$/.test(apiPortRaw.trim())) {
+      throw new FailClosedError(["JARVIS_API_PORT (must be 1-65535)"]);
+    }
+    const parsed = Number.parseInt(apiPortRaw.trim(), 10);
     if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
       throw new FailClosedError(["JARVIS_API_PORT (must be 1-65535)"]);
     }
@@ -87,11 +102,13 @@ export function loadOrchestrationConfig(
       env["WICK_BASELINE_WORKERS"],
       1,
       "WICK_BASELINE_WORKERS",
+      64,
     ),
     baselineWorkerGpus: parsePositiveInt(
       env["WICK_BASELINE_WORKER_GPUS"],
       4,
       "WICK_BASELINE_WORKER_GPUS",
+      64,
     ),
     hasRunPodKey: (env["RUNPOD_API_KEY"] ?? "").trim() !== "",
     hasRedisUrl: (env["REDIS_URL"] ?? "").trim() !== "",

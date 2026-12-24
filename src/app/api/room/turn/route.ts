@@ -17,6 +17,7 @@
  */
 
 import { z } from "zod";
+import { readJson } from "../../../../server/appContext";
 import {
   DEFAULT_BOND,
   processTurn,
@@ -31,10 +32,11 @@ const BondSchema = z.object({
   respect: z.number().min(0).max(1),
 });
 
+const noControls = (v: string): boolean => !/[\u0000-\u001f\u007f]/.test(v);
 export const TurnRequestSchema = z.object({
-  accountId: z.string().min(1).max(128),
-  characterKey: z.string().min(1).max(128),
-  characterName: z.string().min(1).max(128),
+  accountId: z.string().min(1).max(128).refine(noControls),
+  characterKey: z.string().min(1).max(128).refine(noControls),
+  characterName: z.string().min(1).max(128).refine(noControls),
   userText: z.string().min(1).max(4000),
   /**
    * Optional line from an upstream provider integration. Absent = template
@@ -67,18 +69,38 @@ export interface RoomPersistenceAdapter {
  * restart, and is not shared across instances. It exists so the turn
  * pipeline is real and testable before database wiring — not as storage.
  */
+export const MAX_ROOM_STATES = 10_000;
+
 export class InMemoryRoomPersistenceAdapter implements RoomPersistenceAdapter {
   readonly kind = "in_memory_ephemeral" as const;
   private readonly states = new Map<string, CharacterState>();
+
+  // JSON tuple key: "a:b"+"c" and "a"+"b:c" must not share one state
+  // (the old `${account}:${character}` join collided across accounts).
+  #key(accountId: string, characterKey: string): string {
+    return JSON.stringify([accountId, characterKey]);
+  }
+
+  #put(key: string, state: CharacterState): void {
+    this.states.delete(key); // refresh LRU position
+    this.states.set(key, state);
+    while (this.states.size > MAX_ROOM_STATES) {
+      const oldest = this.states.keys().next().value as string;
+      this.states.delete(oldest);
+    }
+  }
 
   async loadState(
     accountId: string,
     characterKey: string,
     characterName: string,
   ): Promise<CharacterState> {
-    const key = `${accountId}:${characterKey}`;
+    const key = this.#key(accountId, characterKey);
     const existing = this.states.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      this.#put(key, existing);
+      return existing;
+    }
     const fresh: CharacterState = {
       characterKey,
       name: characterName,
@@ -86,13 +108,12 @@ export class InMemoryRoomPersistenceAdapter implements RoomPersistenceAdapter {
       skills: {},
       lessons: [],
     };
-    this.states.set(key, fresh);
+    this.#put(key, fresh);
     return fresh;
   }
 
   async saveTurn(accountId: string, result: TurnResult): Promise<void> {
-    const key = `${accountId}:${result.nextState.characterKey}`;
-    this.states.set(key, result.nextState);
+    this.#put(this.#key(accountId, result.nextState.characterKey), result.nextState);
   }
 }
 
@@ -115,11 +136,22 @@ export { BondSchema };
 // Route handler
 // ---------------------------------------------------------------------------
 
+// Per-account/character turn serialization: parallel turns for the same
+// pair would load-modify-save over each other and lose bond/lessons.
+const turnChains = new Map<string, Promise<unknown>>();
+function serializeTurn<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prior = turnChains.get(key) ?? Promise.resolve();
+  const run = prior.then(fn, fn);
+  turnChains.set(key, run);
+  void run.finally(() => {
+    if (turnChains.get(key) === run) turnChains.delete(key);
+  }).catch(() => undefined);
+  return run;
+}
+
 export async function POST(request: Request): Promise<Response> {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
+  const body: unknown = await readJson(request);
+  if (body === undefined) {
     return Response.json(
       { error: "invalid_json" },
       { status: 400 },
@@ -143,16 +175,22 @@ export async function POST(request: Request): Promise<Response> {
   const { accountId, characterKey, characterName, userText, generatedLine } =
     parsed.data;
 
-  const state = await persistenceAdapter.loadState(
-    accountId,
-    characterKey,
-    characterName,
+  const result = await serializeTurn(
+    JSON.stringify([accountId, characterKey]),
+    async () => {
+      const state = await persistenceAdapter.loadState(
+        accountId,
+        characterKey,
+        characterName,
+      );
+      const turn = processTurn(state, {
+        userText,
+        ...(generatedLine !== undefined ? { generatedLine } : {}),
+      });
+      await persistenceAdapter.saveTurn(accountId, turn);
+      return turn;
+    },
   );
-  const result = processTurn(state, {
-    userText,
-    ...(generatedLine !== undefined ? { generatedLine } : {}),
-  });
-  await persistenceAdapter.saveTurn(accountId, result);
 
   return Response.json({
     spokenLine: result.spokenLine,

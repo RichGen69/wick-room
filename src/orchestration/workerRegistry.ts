@@ -48,6 +48,11 @@ export class DryRunRunPodAdapter implements GpuProviderAdapter {
     gpus: number;
     jobId: string;
   }): Promise<ProviderWorker> {
+    if (!Number.isInteger(request.gpus) || request.gpus < 1 || request.gpus > 64 ||
+        typeof request.jobId !== "string" || request.jobId.length === 0 ||
+        request.jobId.length > 256) {
+      throw new Error("createWorker: gpus must be an integer in 1..64 and jobId a short string");
+    }
     // Idempotent at the provider boundary too: the same job ID returns
     // the same worker instead of creating a second one.
     const existingId = this.#byJobId.get(request.jobId);
@@ -76,6 +81,9 @@ export class DryRunRunPodAdapter implements GpuProviderAdapter {
 
   public async destroyWorker(workerId: string): Promise<void> {
     this.#workers.delete(workerId);
+    for (const [jobId, id] of this.#byJobId) {
+      if (id === workerId) this.#byJobId.delete(jobId);
+    }
   }
 }
 
@@ -121,11 +129,21 @@ export class WorkerRegistry {
       attachError: undefined,
     };
     this.#records.set(worker.workerId, record);
+    // Bound retained history: prune oldest destroyed records beyond cap.
+    if (this.#records.size > 2000) {
+      for (const [id, r] of this.#records) {
+        if (this.#records.size <= 2000) break;
+        if (r.state === "destroyed") this.#records.delete(id);
+      }
+    }
     return record;
   }
 
   public attachToSession(workerId: string, sessionId: string): WorkerRecord {
     const record = this.#mustGet(workerId);
+    if (record.state === "destroyed") {
+      throw new Error(`worker ${workerId} is destroyed and cannot be attached`);
+    }
     record.sessionId = sessionId;
     record.state = "attached";
     record.attachError = undefined;

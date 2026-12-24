@@ -58,11 +58,16 @@ export function clamp01(value: number): number {
 }
 
 function clampDelta(value: number): number {
+  if (!Number.isFinite(value)) return 0; // NaN delta must not poison the bond
   return Math.min(
     MAX_BOND_DELTA_PER_TURN,
     Math.max(-MAX_BOND_DELTA_PER_TURN, value),
   );
 }
+
+/** Growth bounds: a state that appends forever is a slow memory leak. */
+export const MAX_LESSONS_PER_STATE = 200;
+export const MAX_SKILLS_PER_STATE = 200;
 
 // ---------------------------------------------------------------------------
 // Cues (consumed by src/render/roomUnifiedStageController.ts)
@@ -328,8 +333,12 @@ export function processTurn(state: CharacterState, input: TurnInput): TurnResult
   const nextSkills: Record<string, number> = { ...state.skills };
   const skillUpdates: SkillUpdate[] = [];
   for (const skill of practiced) {
+    // hasOwn, not ??: a skill literally named "constructor"/"toString"
+    // would otherwise read the inherited function and corrupt totalXp.
+    const known = Object.hasOwn(nextSkills, skill);
+    if (!known && Object.keys(nextSkills).length >= MAX_SKILLS_PER_STATE) continue;
     const xpGained = Math.min(MAX_SKILL_XP_PER_TURN, 5);
-    const totalXp = (nextSkills[skill] ?? 0) + xpGained;
+    const totalXp = (known ? (nextSkills[skill] as number) : 0) + xpGained;
     nextSkills[skill] = totalXp;
     skillUpdates.push({ skill, xpGained, totalXp });
   }
@@ -342,7 +351,7 @@ export function processTurn(state: CharacterState, input: TurnInput): TurnResult
     name: state.name,
     bond: bondAfter,
     skills: nextSkills,
-    lessons: [...state.lessons, ...lessonsTaught],
+    lessons: [...state.lessons, ...lessonsTaught].slice(-MAX_LESSONS_PER_STATE),
   };
 
   return {

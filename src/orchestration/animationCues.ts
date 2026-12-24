@@ -29,6 +29,8 @@ export interface CueRecord {
   readonly detail: string | undefined;
 }
 
+export const MAX_CUE_RECORDS = 1000;
+
 export class CueLedger {
   public readonly records: CueRecord[] = [];
   readonly #counts: Record<CueOutcome, number> = {
@@ -38,9 +40,15 @@ export class CueLedger {
   };
 
   public record(cue: AnimationCue, outcome: CueOutcome, detail?: string): CueRecord {
+    if (outcome !== "fired" && outcome !== "gated" && outcome !== "failed") {
+      throw new Error(`unknown cue outcome: ${String(outcome)}`);
+    }
     const entry: CueRecord = { cue, outcome, detail };
     this.records.push(entry);
-    this.#counts[outcome] += 1;
+    if (this.records.length > MAX_CUE_RECORDS) {
+      this.records.splice(0, this.records.length - MAX_CUE_RECORDS);
+    }
+    this.#counts[outcome] += 1; // totals keep counting past the ring cap
     return entry;
   }
 
@@ -90,7 +98,19 @@ export class DryRunCueDispatcher {
   public async dispatch(cue: AnimationCue): Promise<CueDispatchResult> {
     let outcome: CueOutcome;
     let detail: string | undefined;
-    if (!this.#gate(cue)) {
+    let gateOpen: boolean;
+    try {
+      gateOpen = this.#gate(cue);
+    } catch (error) {
+      // A throwing gate is a failed cue, recorded — never an unrecorded
+      // exception escaping the accounting this class exists to keep.
+      outcome = "failed";
+      detail = `cue gate threw: ${error instanceof Error ? error.message : String(error)}`;
+      this.#ledger.record(cue, outcome, detail);
+      try { this.#onOutcome?.(outcome); } catch { /* metrics hook must not break dispatch */ }
+      return { outcome, detail, dryRun: true };
+    }
+    if (!gateOpen) {
       outcome = "gated";
       detail = "withheld by cue gate";
     } else {
@@ -103,7 +123,7 @@ export class DryRunCueDispatcher {
       }
     }
     this.#ledger.record(cue, outcome, detail);
-    this.#onOutcome?.(outcome);
+    try { this.#onOutcome?.(outcome); } catch { /* metrics hook must not break dispatch */ }
     return { outcome, detail, dryRun: true };
   }
 }

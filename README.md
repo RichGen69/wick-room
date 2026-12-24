@@ -181,6 +181,24 @@ entry, a Redis instance (for the BullMQ adapter), GPU budget approval
 Prometheus, and an Unreal/Pixel Streaming 2 host. Until then this layer
 runs dry-run only.
 
+## RGAP round 2 hardening (2026-12-24)
+
+Deep audit pass, tests 83 → 111 (`tests/round2.test.ts`). Highlights:
+character ownership (seeded roster immutable via API; only owners mutate
+their characters), per-user session cap (8) + orchestrator cap (256),
+concurrent same-id session dedupe and provisioning-failure cleanup (no
+leaked fleet capacity/workers), register race closed, JWT/scrypt hostile-
+input hardening, login timing equalized, containment unicode normalization
+(zero-width/curly-apostrophe/fullwidth bypasses), room-state key collision
++ LRU bound + per-pair turn serialization, bounded JSON bodies everywhere,
+LiveKit view-only tokens can no longer publish data-channel control,
+provider failures are 502s (not crashes), metrics/scrape-config injection
+guards, execution-graph Kahn planner (deep chains no longer stack-overflow),
+dev-server body cap/timeouts/traversal fix and `JARVIS_API_HOST` bind
+(containers set `0.0.0.0`), optional `METRICS_TOKEN` gate for `/api/metrics`.
+Still dry-run / NOT CONNECTED exactly as labeled elsewhere; no provider
+calls, spend, or deploys were made for this pass.
+
 ## Secrets rule
 
 Never commit a filled env file, never put a key in code, never invent a

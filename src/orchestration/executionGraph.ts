@@ -52,87 +52,96 @@ function findCycle(
   nodes: ReadonlyMap<string, GraphNode>,
   remaining: ReadonlySet<string>,
 ): string[] {
-  // DFS over the unplanned subgraph to extract one concrete cycle path.
-  const visiting: string[] = [];
+  // Iterative DFS over the unplanned subgraph (recursion would stack-
+  // overflow on a deep chain instead of reporting the cycle).
   const visited = new Set<string>();
-
-  const visit = (id: string): string[] | undefined => {
-    const cycleStart = visiting.indexOf(id);
-    if (cycleStart >= 0) {
-      return [...visiting.slice(cycleStart), id];
-    }
-    if (visited.has(id)) {
-      return undefined;
-    }
-    visiting.push(id);
-    const node = nodes.get(id);
-    if (node !== undefined) {
-      for (const dependency of node.dependsOn) {
-        if (remaining.has(dependency)) {
-          const found = visit(dependency);
-          if (found !== undefined) {
-            return found;
-          }
+  for (const startId of remaining) {
+    if (visited.has(startId)) continue;
+    const stack: { id: string; nextDep: number }[] = [{ id: startId, nextDep: 0 }];
+    const path: string[] = [startId];
+    const inPath = new Set<string>([startId]);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1] as { id: string; nextDep: number };
+      const node = nodes.get(frame.id);
+      const deps = (node?.dependsOn ?? []).filter((d) => remaining.has(d));
+      if (frame.nextDep < deps.length) {
+        const dep = deps[frame.nextDep] as string;
+        frame.nextDep += 1;
+        if (inPath.has(dep)) {
+          return [...path.slice(path.indexOf(dep)), dep];
         }
+        if (!visited.has(dep)) {
+          stack.push({ id: dep, nextDep: 0 });
+          path.push(dep);
+          inPath.add(dep);
+        }
+      } else {
+        stack.pop();
+        path.pop();
+        inPath.delete(frame.id);
+        visited.add(frame.id);
       }
-    }
-    visiting.pop();
-    visited.add(id);
-    return undefined;
-  };
-
-  for (const id of remaining) {
-    const found = visit(id);
-    if (found !== undefined) {
-      return found;
     }
   }
   return [...remaining];
 }
 
+export const MAX_GRAPH_NODES = 10_000;
+
 export function planExecution(nodes: readonly GraphNode[]): ExecutionPlan {
+  if (nodes.length > MAX_GRAPH_NODES) {
+    throw new Error(`execution graph too large: ${nodes.length} > ${MAX_GRAPH_NODES} nodes`);
+  }
   const byId = new Map<string, GraphNode>();
-  for (const node of nodes) {
-    if (node.id.trim() === "") {
+  const inputIndex = new Map<string, number>();
+  nodes.forEach((node, i) => {
+    if (typeof node.id !== "string" || node.id.trim() === "") {
       throw new DuplicateNodeError("(empty id)");
     }
     if (byId.has(node.id)) {
       throw new DuplicateNodeError(node.id);
     }
     byId.set(node.id, node);
-  }
+    inputIndex.set(node.id, i);
+  });
+  // Kahn's algorithm O(nodes + edges); waves preserve input order.
+  const indegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
   for (const node of nodes) {
-    for (const dependency of node.dependsOn) {
+    const deps = [...new Set(node.dependsOn)];
+    for (const dependency of deps) {
       if (!byId.has(dependency)) {
         throw new UnknownDependencyError(node.id, dependency);
       }
+      const list = dependents.get(dependency) ?? [];
+      list.push(node.id);
+      dependents.set(dependency, list);
     }
+    indegree.set(node.id, deps.length);
   }
-
-  const planned = new Set<string>();
   const order: string[] = [];
   const waves: string[][] = [];
-
-  while (planned.size < nodes.length) {
-    const wave = nodes
-      .filter(
-        (node) =>
-          !planned.has(node.id) &&
-          node.dependsOn.every((dependency) => planned.has(dependency)),
-      )
-      .map((node) => node.id);
-    if (wave.length === 0) {
-      const remaining = new Set(
-        nodes.filter((node) => !planned.has(node.id)).map((node) => node.id),
-      );
-      throw new CycleError(findCycle(byId, remaining));
-    }
-    for (const id of wave) {
-      planned.add(id);
-      order.push(id);
-    }
+  let wave = nodes.filter((n) => indegree.get(n.id) === 0).map((n) => n.id);
+  while (wave.length > 0) {
     waves.push(wave);
+    order.push(...wave);
+    const next: string[] = [];
+    for (const id of wave) {
+      for (const dependent of dependents.get(id) ?? []) {
+        const remaining = (indegree.get(dependent) ?? 0) - 1;
+        indegree.set(dependent, remaining);
+        if (remaining === 0) next.push(dependent);
+      }
+    }
+    next.sort((a, b) => (inputIndex.get(a) ?? 0) - (inputIndex.get(b) ?? 0));
+    wave = next;
   }
-
+  if (order.length < nodes.length) {
+    const planned = new Set(order);
+    const remaining = new Set(
+      nodes.filter((node) => !planned.has(node.id)).map((node) => node.id),
+    );
+    throw new CycleError(findCycle(byId, remaining));
+  }
   return { order, waves };
 }

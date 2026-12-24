@@ -36,11 +36,16 @@ export interface JarvisMonitor {
   onSessionEvent(event: SessionEvent): void;
 }
 
+export const MAX_MONITOR_EVENTS = 1000;
+
 export class InMemoryJarvisMonitor implements JarvisMonitor {
   public readonly events: SessionEvent[] = [];
 
   public onSessionEvent(event: SessionEvent): void {
     this.events.push(event);
+    if (this.events.length > MAX_MONITOR_EVENTS) {
+      this.events.splice(0, this.events.length - MAX_MONITOR_EVENTS);
+    }
   }
 
   public eventsFor(sessionId: string): SessionEvent[] {
@@ -114,7 +119,12 @@ export class SessionLifecycle {
             detail,
           };
     this.history.push(event);
-    this.#monitor?.onSessionEvent(event);
+    try {
+      this.#monitor?.onSessionEvent(event);
+    } catch {
+      // Observability must never break the lifecycle it observes: the
+      // transition already happened, so a throwing monitor is swallowed.
+    }
     return event;
   }
 }

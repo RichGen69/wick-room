@@ -8,6 +8,7 @@ const nav = document.getElementById("nav");
 const token = () => localStorage.getItem("wick_token") || "";
 async function api(path, options = {}) {
   const res = await fetch(API + path, {
+    signal: AbortSignal.timeout(15000),
     ...options,
     headers: { "content-type": "application/json",
       ...(token() ? { authorization: "Bearer " + token() } : {}),
@@ -59,7 +60,7 @@ async function viewDashboard() {
     ${sessions.map((s) => `<div class="card"><strong>${esc(s.mode)}</strong>
       ${esc(s.characterId || "")} — ${esc(s.state)}, ${s.streamSlots} slot(s),
       ${s.totalGpus} GPU(s)${s.dryRun ? " (dry-run)" : ""}
-      <a href="#/session/${s.sessionId}">open</a></div>`).join("")}
+      <a href="#/session/${esc(encodeURIComponent(s.sessionId))}">open</a></div>`).join("")}
     <p><a href="#/characters">Launch a character →</a></p>`;
 }
 
@@ -71,9 +72,12 @@ async function viewCharacters() {
     <p class="dim">default mode: ${esc(c.defaultMode)}${c.seeded ? " · seeded" : ""}</p>
     <button data-launch="${esc(c.id)}">Launch ${esc(c.defaultMode)}</button></div>`).join("");
   app.querySelectorAll("[data-launch]").forEach((b) => b.onclick = async () => {
-    const { session } = await api("/api/sessions", { method: "POST",
-      body: JSON.stringify({ characterId: b.dataset.launch }) });
-    location.hash = "#/session/" + session.sessionId;
+    try {
+      const { session } = await api("/api/sessions", { method: "POST",
+        body: JSON.stringify({ characterId: b.dataset.launch }) });
+      location.hash = "#/session/" + encodeURIComponent(session.sessionId);
+    } catch (err) { app.insertAdjacentHTML("beforeend",
+      `<p class="error">${esc(err.message)}</p>`); }
   });
 }
 
@@ -101,14 +105,22 @@ async function viewStudio() {
     } catch (err) { document.getElementById("err").textContent = err.message; }
   };
   app.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
-    await api("/api/characters/" + b.dataset.del, { method: "DELETE" });
-    viewStudio();
+    try {
+      await api("/api/characters/" + encodeURIComponent(b.dataset.del),
+        { method: "DELETE" });
+      viewStudio();
+    } catch (err) {
+      // Seeded/other-owner characters refuse deletion (403) — say so
+      // instead of an unhandled rejection and a silently stale list.
+      app.insertAdjacentHTML("beforeend",
+        `<p class="error">${esc(err.message)}</p>`);
+    }
   });
 }
 
 async function viewSession(id) {
   nav.hidden = false;
-  const { session } = await api("/api/sessions/" + id);
+  const { session } = await api("/api/sessions/" + encodeURIComponent(id));
   const placeholder = `<body style="background:#000;color:#d4af37;font-family:sans-serif;
     display:grid;place-items:center;height:100vh;margin:0;text-align:center">
     <div><h2>PIXEL STREAMING 2 — DRY-RUN PLACEHOLDER</h2>
@@ -121,7 +133,9 @@ async function viewSession(id) {
       srcdoc="${esc(placeholder)}"></iframe>
     <p><button id="end">End session</button></p>`;
   document.getElementById("end").onclick = async () => {
-    await api("/api/sessions/" + id, { method: "DELETE" });
+    try {
+      await api("/api/sessions/" + encodeURIComponent(id), { method: "DELETE" });
+    } catch { /* already ended/gone — dashboard is still the way out */ }
     location.hash = "#/dashboard";
   };
 }
